@@ -34,7 +34,7 @@ A runaway multi-hundred-MB or multi-GB background command emitting periodic outp
 ## Quick Start (macOS)
 
 ```bash
-git clone <your-repo-url> antigravity-ssd-guard
+git clone https://github.com/lotar/antigravity-ssd-guard.git
 cd antigravity-ssd-guard
 ./install.sh
 ```
