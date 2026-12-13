@@ -147,6 +147,43 @@ class TestAntigravitySSDGuard(unittest.TestCase):
         self.assertTrue(stat.S_ISLNK(st.st_mode))
         self.assertEqual(os.path.getsize(log), 0)
 
+    def test_discovery_skips_rescan_between_intervals_and_wakes_on_new_conv(self) -> None:
+        cfg = guard_mod.GuardConfig(
+            antigravity_dir=self.root,
+            active_threshold_bytes=1024 * 1024,
+            burst_threshold_bytes=10 * 1024 * 1024,
+            discovery_interval_s=60.0,
+            full_sweep_s=300.0,
+            notify=False,
+            log_file=self.log_file,
+        )
+        g = guard_mod.SSDGuard(cfg)
+        # Initial full sweep sets _last_full_sweep without running WAL discovery yet.
+        g.sweep(force_full=True)
+        self.assertEqual(g.conv_scan_count, 0)
+
+        # First fast sweep runs WAL discovery once.
+        g.sweep(force_full=False)
+        self.assertEqual(g.conv_scan_count, 1)
+
+        # Immediate second fast sweep with unchanged dir mtimes skips WAL rescan.
+        g.sweep(force_full=False)
+        self.assertEqual(g.conv_scan_count, 1)
+
+        # Creating a brand-new conversation changes conversations/ dir mtime -> immediate rescan!
+        time.sleep(0.02)
+        new_conv = "99999999-8888-7777-6666-555555555555"
+        (self.convs_dir / f"{new_conv}.db-wal").write_bytes(b"new-wal")
+        new_tasks = self.root / "brain" / new_conv / ".system_generated" / "tasks"
+        new_tasks.mkdir(parents=True)
+        burst_log = new_tasks / "task-1.log"
+        burst_log.write_bytes(b"z" * (11 * 1024 * 1024))
+
+        events = g.sweep(force_full=False)
+        self.assertEqual(g.conv_scan_count, 2)
+        self.assertEqual(len(events), 1)
+        self.assertTrue(burst_log.is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,7 +36,8 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 TASK_LOG_RE = re.compile(r"^task-(\d+)\.log$")
 DEFAULT_INTERVAL_S = 3.0
-DEFAULT_FULL_SWEEP_S = 60.0
+DEFAULT_DISCOVERY_INTERVAL_S = 30.0
+DEFAULT_FULL_SWEEP_S = 300.0
 DEFAULT_ACTIVE_WINDOW_S = 600.0
 DEFAULT_ACTIVE_THRESHOLD_MB = 1.0
 DEFAULT_BURST_THRESHOLD_MB = 10.0
@@ -154,6 +155,7 @@ class GuardConfig:
         burst_max_age_s: float = DEFAULT_BURST_MAX_AGE_S,
         active_window_s: float = DEFAULT_ACTIVE_WINDOW_S,
         interval_s: float = DEFAULT_INTERVAL_S,
+        discovery_interval_s: float = DEFAULT_DISCOVERY_INTERVAL_S,
         full_sweep_s: float = DEFAULT_FULL_SWEEP_S,
         dry_run: bool = False,
         notify: bool = True,
@@ -167,6 +169,7 @@ class GuardConfig:
         self.burst_max_age_s = burst_max_age_s
         self.active_window_s = active_window_s
         self.interval_s = interval_s
+        self.discovery_interval_s = discovery_interval_s
         self.full_sweep_s = full_sweep_s
         self.dry_run = dry_run
         self.notify = notify
@@ -180,31 +183,77 @@ class SSDGuard:
         self._seen: Dict[Path, Tuple[int, int, float]] = {}
         self._active_convs: Dict[str, float] = {}
         self._last_full_sweep: float = 0.0
+        self._last_conv_scan: float = 0.0
+        self._last_conv_dir_mtime_ns: int = -1
+        self._last_brain_dir_mtime_ns: int = -1
+        self.conv_scan_count: int = 0
         self.neutralized_count: int = 0
 
-    def _discover_active_conversations(self, now: float) -> Set[str]:
+    def _dir_mtime_ns(self, path: Path) -> int:
+        try:
+            return os.stat(path).st_mtime_ns
+        except OSError:
+            return -1
+
+    def _discover_active_conversations(self, now: float, mono: float) -> Set[str]:
         active: Set[str] = set()
         cutoff = now - self.cfg.active_window_s
 
-        # 1. Active conversation DB / WAL files (fast directory scan).
         conv_dir = self.cfg.conversations_dir
-        if conv_dir.is_dir():
-            try:
-                with os.scandir(conv_dir) as it:
-                    for entry in it:
-                        name = entry.name
-                        if not (name.endswith(".db") or name.endswith(".db-wal")):
-                            continue
-                        try:
-                            st = entry.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        if st.st_mtime >= cutoff:
-                            conv_id = name.split(".", 1)[0]
-                            active.add(conv_id)
-                            self._active_convs[conv_id] = now
-            except OSError:
-                pass
+        brain_dir = self.cfg.brain_dir
+        conv_mtime = self._dir_mtime_ns(conv_dir)
+        brain_mtime = self._dir_mtime_ns(brain_dir)
+
+        dir_changed = (
+            conv_mtime != self._last_conv_dir_mtime_ns
+            or brain_mtime != self._last_brain_dir_mtime_ns
+        )
+        interval_due = (
+            self._last_conv_scan == 0.0
+            or (mono - self._last_conv_scan) >= self.cfg.discovery_interval_s
+        )
+
+        # 1. Rescan conversations/*.db-wal only when a new dir entry appears or the discovery interval elapses.
+        if dir_changed or interval_due:
+            self._last_conv_scan = mono
+            self._last_conv_dir_mtime_ns = conv_mtime
+            self._last_brain_dir_mtime_ns = brain_mtime
+            self.conv_scan_count += 1
+
+            if conv_dir.is_dir():
+                try:
+                    with os.scandir(conv_dir) as it:
+                        for entry in it:
+                            name = entry.name
+                            if not name.endswith(".db-wal"):
+                                continue
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if st.st_mtime >= cutoff:
+                                conv_id = name[:-7]
+                                active.add(conv_id)
+                                self._active_convs[conv_id] = now
+                except OSError:
+                    pass
+
+            # Also pick up newly-created brain/<conv> directories immediately even before WAL exists.
+            if dir_changed and brain_dir.is_dir():
+                try:
+                    with os.scandir(brain_dir) as it:
+                        for entry in it:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if st.st_mtime >= cutoff:
+                                active.add(entry.name)
+                                self._active_convs[entry.name] = now
+                except OSError:
+                    pass
 
         # 2. Recently active conversations cached from earlier ticks.
         for conv_id, ts in list(self._active_convs.items()):
@@ -215,7 +264,9 @@ class SSDGuard:
 
         return active
 
-    def _iter_candidate_task_dirs(self, now: float, force_full: bool = False) -> Iterable[Path]:
+    def _iter_candidate_task_dirs(
+        self, now: float, mono: float, force_full: bool = False
+    ) -> Iterable[Path]:
         brain_dir = self.cfg.brain_dir
         if not brain_dir.is_dir():
             return
@@ -235,7 +286,7 @@ class SSDGuard:
                 return
             return
 
-        for conv_id in self._discover_active_conversations(now):
+        for conv_id in self._discover_active_conversations(now, mono):
             tdir = brain_dir / conv_id / ".system_generated" / "tasks"
             if tdir.is_dir():
                 yield tdir
@@ -246,7 +297,7 @@ class SSDGuard:
         mono = time.monotonic()
         events: List[dict] = []
 
-        for tdir in self._iter_candidate_task_dirs(now, force_full=force_full):
+        for tdir in self._iter_candidate_task_dirs(now, mono, force_full=force_full):
             conv_id = tdir.parent.parent.name
             try:
                 with os.scandir(tdir) as it:
@@ -269,15 +320,17 @@ class SSDGuard:
                             continue
 
                         p = Path(entry.path)
-                        self._active_convs[conv_id] = now
 
                         # Never touch a log whose task has already finished.
                         if step_output_exists(p, task_num):
                             self._seen.pop(p, None)
                             continue
 
-                        prev = self._seen.get(p)
                         age_s = max(0.0, now - st.st_mtime)
+                        if age_s <= self.cfg.active_window_s:
+                            self._active_convs[conv_id] = now
+
+                        prev = self._seen.get(p)
                         trigger_reason: Optional[str] = None
 
                         if prev is not None and st.st_mtime_ns > prev[0]:
@@ -508,6 +561,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Active poll interval in seconds (default: {DEFAULT_INTERVAL_S})",
     )
     p.add_argument(
+        "--discovery-interval",
+        type=float,
+        default=DEFAULT_DISCOVERY_INTERVAL_S,
+        help=f"Conversation WAL discovery interval in seconds (default: {DEFAULT_DISCOVERY_INTERVAL_S})",
+    )
+    p.add_argument(
         "--full-sweep-interval",
         type=float,
         default=DEFAULT_FULL_SWEEP_S,
@@ -545,6 +604,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         active_threshold_bytes=int(args.active_mb * 1024 * 1024),
         burst_threshold_bytes=int(args.burst_mb * 1024 * 1024),
         interval_s=max(0.5, args.interval),
+        discovery_interval_s=max(1.0, args.discovery_interval),
         full_sweep_s=max(5.0, args.full_sweep_interval),
         dry_run=args.dry_run,
         notify=not args.no_notify,
