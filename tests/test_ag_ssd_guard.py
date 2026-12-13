@@ -1,9 +1,12 @@
 import os
 import stat
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import ag_ssd_guard as guard_mod
 
