@@ -79,4 +79,4 @@ python3 -m unittest discover -s tests -v
 
 ## License
 
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)).
